@@ -48,7 +48,7 @@ class ReaderPool:
 
     Each read borrows a `BioFile` that no other thread is using, so once the
     pool has `biofile`, read it only through the pool. The extra `BioFile`s are
-    opened when first needed (without OME metadata, which reads don't use), and
+    opened when first needed, with only the metadata that reads need, and
     closed by their finalizers once the pool is freed.
     """
 
@@ -139,7 +139,17 @@ class ReaderPool:
                 return self._idle.pop()
             self._n_open += 1
         try:
-            return BioFile(self.biofile.filename, meta=False).open()
+            # Only the metadata that reads need: Bio-Formats skips the file's
+            # original metadata, which bffile converts to Python on every open
+            # (thousands of entries in some LIFs: slow, and slower still when
+            # several readers open at once). Not for `self.biofile`: some
+            # readers (e.g. SVS) then also leave out OME metadata (pixel size).
+            return BioFile(
+                self.biofile.filename,
+                meta=False,
+                # typed dict[str, bool], but bffile passes on str(value)
+                options={"metadata.level": "MINIMUM"},  # pyright: ignore[reportArgumentType]
+            ).open()
         except Exception as e:  # e.g. too many open files
             log.warning("Could not open another reader of %s: %s", self.biofile, e)
             with self._cond:

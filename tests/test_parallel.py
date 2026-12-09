@@ -142,6 +142,17 @@ def test_plane_split_into_tiles(
     assert spans[12] == (20, 21, 33, 34)
 
 
+def test_extra_readers_skip_original_metadata(pnm_file: Callable) -> None:
+    pool = _pool(pnm_file(False), 4)
+    arr = ParallelArray(pool, 0)
+    arr._tile_size = (16, 16)  # so that a plane is read by several readers
+    np.asarray(arr)
+    extra = [bf for bf in pool._idle if bf is not pool.biofile]
+    assert extra
+    assert pool.biofile.global_metadata()  # the PGM reader's one entry
+    assert all(not bf.global_metadata() for bf in extra)
+
+
 def test_planes_are_not_split_without_narrower_tiles(
     pnm_file: Callable, monkeypatch: pytest.MonkeyPatch
 ) -> None:
