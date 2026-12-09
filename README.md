@@ -13,7 +13,7 @@ Use the classic Java-based OME Bio-Formats reader you know and love from ImageJ/
 
 This plugin leverages [`bffile`](https://imaging-formats.github.io/bffile/), a modern Bio-Formats wrapper for Python: 
 - "Batteries include": no special Java setup is required
-- Layer data is returned as [LazyBioArray](https://imaging-formats.github.io/bffile/api/#bffile.LazyBioArray) with full lazy indexing and slicing (with no additional dependencis on dask/xarray/zarr)
+- Layer data is lazy, like bffile's [LazyBioArray](https://imaging-formats.github.io/bffile/api/#bffile.LazyBioArray), and reads with several Bio-Formats readers at once (with no additional dependencis on dask/xarray/zarr)
 - Basic OME metadata handling to identify channel axis and scale
 - Automatic handling of multiple resolution levels as napari MultiScaleData
 
@@ -21,7 +21,7 @@ Additionally, it provides a convenient Series selection widget allowing you to c
 
 ## Installation
 
-You can install the plugin using the built-in napari Plugin manager in the Plugins menu or from either conda-forge or PyPI over a wide range of Python versions (3.10-3.14) using your favorite package manager. E.g.:
+You can install the plugin using the built-in napari Plugin manager in the Plugins menu or from either conda-forge or PyPI over a wide range of Python versions (3.11-3.14) using your favorite package manager. E.g.:
 
 ```bash
 conda install napari-bioformats
@@ -38,6 +38,14 @@ pip install napari-bioformats
 >
 > This package automatically downloads and manages the Java runtime using
 > [cjdk](https://github.com/cachedjdk/cjdk) (via [scyjava](https://github.com/scijava/scyjava)).
+
+## Parallel reads
+
+A Bio-Formats reader decodes one plane or tile at a time, so the plugin opens a
+file with up to 8 readers (one per CPU) and splits each read between them: a
+3D view reads its planes in parallel, and a 2D view of a whole-slide image reads
+its tiles in parallel. Set the `NAPARI_BIOFORMATS_READERS` environment variable
+to change how many readers a file may use, e.g. `1` to read with one.
 
 ## Contributing
 

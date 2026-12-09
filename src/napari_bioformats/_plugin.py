@@ -6,6 +6,8 @@ from typing import TYPE_CHECKING, Any
 
 from bffile import BioFile
 
+from ._parallel import ParallelArray, ReaderPool, default_size
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
@@ -45,16 +47,17 @@ def _reader_function(path: PathOrPaths) -> list[LayerData]:
 
     split_channels = True
     ome_meta = bf.ome_metadata
+    pool = ReaderPool(bf, default_size())
     layers = []
     for i in indices:
         series = bf[i]
         if series.resolution_count > 1:
             data: Any = [
-                series.as_array(resolution=r) for r in range(series.resolution_count)
+                ParallelArray(pool, i, r) for r in range(series.resolution_count)
             ]
             ndim = data[0].ndim
         else:
-            data = series.as_array()
+            data = ParallelArray(pool, i)
             ndim = data.ndim
 
         scale = [1] * (ndim - 1)
