@@ -14,8 +14,8 @@ import operator
 import os
 import queue
 import threading
-from concurrent.futures import Future, ThreadPoolExecutor, wait
-from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, suppress
 from itertools import pairwise, product
 from typing import TYPE_CHECKING, Any, TypeVar
 
@@ -35,11 +35,28 @@ log = logging.getLogger(__name__)
 # (e.g. an executor per file) would leak JVM threads.
 _EXECUTOR = ThreadPoolExecutor(thread_name_prefix="napari-bioformats-read")
 
+# Bio-Formats logs to bffile's logger, on the thread that called it
+_quiet = threading.local()
+logging.getLogger("bffile").addFilter(lambda _: not getattr(_quiet, "active", False))
+
+
+@contextmanager
+def _without_java_log() -> Iterator[None]:
+    """Drop the log events of Bio-Formats calls on this thread."""
+    _quiet.active = True
+    try:
+        yield
+    finally:
+        _quiet.active = False
+
 
 def default_size() -> int:
     """Readers per file: $NAPARI_BIOFORMATS_READERS, or one per CPU up to 8."""
     if env := os.environ.get("NAPARI_BIOFORMATS_READERS"):
-        return max(1, int(env))
+        try:
+            return max(1, int(env))
+        except ValueError:
+            log.warning("Ignoring NAPARI_BIOFORMATS_READERS=%r: not an integer", env)
     return min(8, os.cpu_count() or 1)
 
 
@@ -58,6 +75,10 @@ class ReaderPool:
         self._n_open = 1
         self._idle = [biofile]
         self._cond = threading.Condition()
+
+    def __reduce__(self) -> tuple:
+        # a copy (e.g. napari's Duplicate Layer) opens readers of its own
+        return ReaderPool, (self.biofile, self._size)
 
     @property
     def size(self) -> int:
@@ -78,16 +99,15 @@ class ReaderPool:
 
         The calling thread works through the jobs, and up to `n - 1` pool
         threads help, each with a `BioFile` of its own. A helper that finds none
-        idle (and can't open one) leaves its share to the others. After an
-        error, the others stop after their current job, and the error is raised.
+        idle opens one, or, if it can't, leaves its share to the others. Returns
+        once every job is done, without waiting for a helper that is still
+        opening its `BioFile`. After an error, the others stop after their
+        current job, and the first error is raised.
         """
-        todo: queue.SimpleQueue[T] = queue.SimpleQueue()
+        todo: queue.Queue[T] = queue.Queue()
         for job in jobs:
             todo.put(job)
-
-        def drop_jobs() -> None:
-            while not todo.empty():
-                todo.get_nowait()
+        errors: list[BaseException] = []
 
         def drain(bf: BioFile) -> None:
             while True:
@@ -95,35 +115,34 @@ class ReaderPool:
                     job = todo.get_nowait()
                 except queue.Empty:
                     return
-                fn(bf, job)
+                try:
+                    fn(bf, job)
+                except BaseException as e:
+                    errors.append(e)
+                    with suppress(queue.Empty):  # drop the jobs left
+                        while True:
+                            todo.get_nowait()
+                            todo.task_done()
+                finally:
+                    todo.task_done()
 
         def helper() -> None:
-            bf = self._take(wait=False)
-            if bf is None:
+            if todo.empty():  # e.g. it started after the others read every job
                 return
-            try:
-                drain(bf)
-            except BaseException:
-                drop_jobs()
-                raise
-            finally:
-                self._give_back(bf)
+            bf = self._take(wait=False)
+            if bf is not None:
+                try:
+                    drain(bf)
+                finally:
+                    self._give_back(bf)
 
-        helpers: list[Future[None]] = []
-        try:
-            with self.reader() as bf:
-                for _ in range(min(n, len(jobs)) - 1):
-                    helpers.append(_EXECUTOR.submit(helper))
-                drain(bf)
-        finally:
-            drop_jobs()  # after an error: the helpers stop after their current job
-            for f in helpers:
-                f.cancel()  # one that hasn't started (e.g. queued behind other
-                # files' jobs) has nothing left to do
-            wait(helpers)
-        for f in helpers:
-            if not f.cancelled():
-                f.result()  # raises a helper's error
+        with self.reader() as bf:
+            for _ in range(min(n, len(jobs)) - 1):
+                _EXECUTOR.submit(helper)
+            drain(bf)
+        todo.join()  # the helpers' jobs, not a helper still opening a `BioFile`
+        if errors:
+            raise errors[0]
 
     def _take(self, wait: bool) -> BioFile | None:
         """An idle `BioFile`, or a new one if fewer than `size` are open.
@@ -144,12 +163,13 @@ class ReaderPool:
             # (thousands of entries in some LIFs: slow, and slower still when
             # several readers open at once). Not for `self.biofile`: some
             # readers (e.g. SVS) then also leave out OME metadata (pixel size).
-            return BioFile(
-                self.biofile.filename,
-                meta=False,
-                # typed dict[str, bool], but bffile passes on str(value)
-                options={"metadata.level": "MINIMUM"},  # pyright: ignore[reportArgumentType]
-            ).open()
+            with _without_java_log():  # it would repeat what `self.biofile` logged
+                return BioFile(
+                    self.biofile.filename,
+                    meta=False,
+                    # typed dict[str, bool], but bffile passes on str(value)
+                    options={"metadata.level": "MINIMUM"},  # pyright: ignore[reportArgumentType]
+                ).open()
         except Exception as e:  # e.g. too many open files
             log.warning("Could not open another reader of %s: %s", self.biofile, e)
             with self._cond:
@@ -207,11 +227,18 @@ class ParallelArray:
     def size(self) -> int:
         return int(np.prod(self.shape))
 
+    @property
+    def nbytes(self) -> int:
+        return self.size * self._dtype.itemsize
+
     def __repr__(self) -> str:
         return f"ParallelArray(shape={self.shape}, dtype={self.dtype})"
 
     def __getitem__(self, key: Any) -> ParallelArray:
-        """A view of integers and slices (step 1) of this one."""
+        """A view of integers and slices (step 1) of this one.
+
+        Like `LazyBioArray`, raises NotImplementedError for other indices.
+        """
         region = list(self._region)
         kept = [(i, r) for i, r in enumerate(region) if isinstance(r, range)]
         for (i, r), k in zip(kept, _expand_key(key, len(kept)), strict=True):
@@ -220,7 +247,12 @@ class ParallelArray:
                     raise NotImplementedError("slices with a step are not supported")
                 region[i] = r[k]
             else:
-                region[i] = r[operator.index(k)]
+                try:
+                    k = operator.index(k)
+                except TypeError:
+                    msg = f"indexing with {type(k).__name__} is not supported"
+                    raise NotImplementedError(msg) from None
+                region[i] = r[k]
         view = object.__new__(ParallelArray)
         view.__dict__.update(self.__dict__, _region=tuple(region))
         return view

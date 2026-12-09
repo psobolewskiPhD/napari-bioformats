@@ -3,7 +3,9 @@ on one thread at a time."""
 
 from __future__ import annotations
 
+import copy
 import logging
+import pickle
 import threading
 import time
 from typing import TYPE_CHECKING, Any, cast
@@ -61,6 +63,12 @@ def _serial(path: str) -> Any:
     return BioFile(path).open().as_array()
 
 
+def _wait_for_readers(pool: ReaderPool) -> None:
+    """Wait until every open reader is back in the pool."""
+    with pool._cond:
+        assert pool._cond.wait_for(lambda: len(pool._idle) == pool._n_open, 5)
+
+
 @pytest.mark.parametrize(
     "key",
     [
@@ -79,6 +87,7 @@ def test_reads_match_lazybioarray(fake_file: Callable, key: Any, size: int) -> N
     arr, lazy = ParallelArray(_pool(path, size), 0), _serial(path)
     assert arr.shape == lazy.shape
     assert arr[key].shape == lazy[key].shape
+    assert arr[key].nbytes == lazy[key].nbytes
     np.testing.assert_array_equal(np.asarray(arr[key]), np.asarray(lazy[key]))
 
 
@@ -106,6 +115,10 @@ def test_unsupported_keys(fake_file: Callable) -> None:
     arr = ParallelArray(_pool(fake_file("sizeZ=4"), 2), 0)
     with pytest.raises(NotImplementedError):
         arr[..., ::2]
+    with pytest.raises(NotImplementedError):
+        arr[[0, 1]]
+    with pytest.raises(NotImplementedError):
+        arr[0, 0, np.array([0, 1])]
     with pytest.raises(IndexError):
         arr[0, 0, 4]
     with pytest.raises(IndexError):
@@ -142,15 +155,39 @@ def test_plane_split_into_tiles(
     assert spans[12] == (20, 21, 33, 34)
 
 
+def _take_extra(pool: ReaderPool) -> BioFile:
+    """Open another reader of `pool`'s file."""
+    assert pool._take(wait=False) is pool.biofile
+    extra = pool._take(wait=False)
+    assert extra is not None
+    return extra
+
+
 def test_extra_readers_skip_original_metadata(pnm_file: Callable) -> None:
-    pool = _pool(pnm_file(False), 4)
-    arr = ParallelArray(pool, 0)
-    arr._tile_size = (16, 16)  # so that a plane is read by several readers
-    np.asarray(arr)
-    extra = [bf for bf in pool._idle if bf is not pool.biofile]
-    assert extra
+    pool = _pool(pnm_file(False), 2)
     assert pool.biofile.global_metadata()  # the PGM reader's one entry
-    assert all(not bf.global_metadata() for bf in extra)
+    assert not _take_extra(pool).global_metadata()
+
+
+def test_extra_readers_open_without_java_log(
+    fake_file: Callable,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    pool = _pool(fake_file(), 2)
+    open_ = BioFile.open
+
+    def logging_open(self: BioFile) -> BioFile:
+        # Bio-Formats logs to bffile's logger, on the thread that opens the file
+        logging.getLogger("bffile").warning("Unknown Immersion value")
+        return open_(self)
+
+    monkeypatch.setattr(BioFile, "open", logging_open)
+    with caplog.at_level(logging.WARNING):
+        _take_extra(pool)
+        assert "Unknown Immersion value" not in caplog.text
+        BioFile(pool.biofile.filename).open()
+        assert "Unknown Immersion value" in caplog.text
 
 
 def test_planes_are_not_split_without_narrower_tiles(
@@ -209,6 +246,7 @@ def test_each_biofile_reads_on_one_thread_at_a_time(
         t.join()
     assert errors == []
     assert shared == []
+    _wait_for_readers(pool)
     assert len(used) == pool._n_open == 3
     assert len(pool._idle) == 3
 
@@ -231,6 +269,7 @@ def test_error_is_raised_and_readers_given_back(
     arr = ParallelArray(pool, 0)
     read_plane = BioFile.read_plane
     helper_reading = threading.Event()
+    in_flight: list[int] = []  # helpers' jobs being read
 
     def failing_read_plane(self: BioFile, *args: Any, **kwargs: Any) -> np.ndarray:
         if self is pool.biofile:  # the calling thread's reader
@@ -241,13 +280,19 @@ def test_error_is_raised_and_readers_given_back(
             helper_reading.set()
             if failing == "helper":
                 raise OSError("bad plane")
-            time.sleep(0.05)  # still reading when the caller fails
+            in_flight.append(1)
+            try:
+                time.sleep(0.05)  # still reading when the caller fails
+                return read_plane(self, *args, **kwargs)
+            finally:
+                in_flight.pop()
         return read_plane(self, *args, **kwargs)
 
     monkeypatch.setattr(BioFile, "read_plane", failing_read_plane)
     with pytest.raises(OSError, match="bad plane"):
         np.asarray(arr)
-    assert len(pool._idle) == pool._n_open
+    assert not in_flight  # raised once the jobs that had started were done
+    _wait_for_readers(pool)
 
 
 def test_reads_when_no_more_readers_open(
@@ -257,17 +302,72 @@ def test_reads_when_no_more_readers_open(
 ) -> None:
     path = fake_file("sizeZ=8")
     pool = _pool(path, 4)
-    arr = ParallelArray(pool, 0)
 
     def failing_biofile(*args: Any, **kwargs: Any) -> BioFile:
         raise OSError("Too many open files")
 
     monkeypatch.setattr(_parallel, "BioFile", failing_biofile)
-    with caplog.at_level(logging.WARNING):
-        data = np.asarray(arr)
-    np.testing.assert_array_equal(data, np.asarray(_serial(path)))
+    with caplog.at_level(logging.WARNING), pool.reader():
+        assert pool._take(wait=False) is None
     assert pool.size == pool._n_open == 1
     assert "Too many open files" in caplog.text
+    data = np.asarray(ParallelArray(pool, 0))
+    np.testing.assert_array_equal(data, np.asarray(_serial(path)))
+
+
+def test_reads_do_not_wait_for_readers_to_open(
+    fake_file: Callable, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = fake_file("sizeZ=8")
+    pool = _pool(path, 4)
+    arr = ParallelArray(pool, 0)
+    opening: set[int] = set()  # threads opening a reader
+    started, read_done = threading.Event(), threading.Event()
+    biofile, read_plane = _parallel.BioFile, BioFile.read_plane
+
+    def slow_biofile(*args: Any, **kwargs: Any) -> BioFile:
+        opening.add(threading.get_ident())
+        started.set()
+        try:
+            assert read_done.wait(5)
+            return biofile(*args, **kwargs)
+        finally:
+            opening.discard(threading.get_ident())
+
+    def read_plane_while_opening(self: BioFile, *args: Any, **kwargs: Any) -> Any:
+        assert started.wait(5)  # a helper has started to open a reader
+        return read_plane(self, *args, **kwargs)
+
+    monkeypatch.setattr(_parallel, "BioFile", slow_biofile)
+    monkeypatch.setattr(BioFile, "read_plane", read_plane_while_opening)
+    np.testing.assert_array_equal(np.asarray(arr), np.asarray(_serial(path)))
+    assert opening  # the read is done while a helper is still opening a reader
+    read_done.set()
+    _wait_for_readers(pool)
+    assert pool._n_open > 1  # for the next read
+
+
+def test_copies_open_readers_of_their_own(fake_file: Callable) -> None:
+    arr = ParallelArray(_pool(fake_file("sizeT=2", "sizeZ=3"), 2), 0)[1]
+    # e.g. napari's Duplicate Layer deep-copies the layer data
+    for copied in (copy.deepcopy(arr), pickle.loads(pickle.dumps(arr))):
+        assert copied._pool.biofile is not arr._pool.biofile
+        np.testing.assert_array_equal(np.asarray(copied), np.asarray(arr))
+
+
+@pytest.mark.parametrize(("env", "size"), [("3", 3), ("0", 1), ("all", None)])
+def test_default_size(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    env: str,
+    size: int | None,
+) -> None:
+    monkeypatch.delenv("NAPARI_BIOFORMATS_READERS", raising=False)
+    default = _parallel.default_size()
+    monkeypatch.setenv("NAPARI_BIOFORMATS_READERS", env)
+    with caplog.at_level(logging.WARNING):
+        assert _parallel.default_size() == (size or default)
+    assert ("Ignoring" in caplog.text) == (size is None)
 
 
 def test_reader_function_layers_read_in_parallel(
