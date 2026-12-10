@@ -180,12 +180,14 @@ def test_extra_readers_open_without_java_log(
     def logging_open(self: BioFile) -> BioFile:
         # Bio-Formats logs to bffile's logger, on the thread that opens the file
         logging.getLogger("bffile").warning("Unknown Immersion value")
+        logging.getLogger("bffile").error("Bad tile")
         return open_(self)
 
     monkeypatch.setattr(BioFile, "open", logging_open)
     with caplog.at_level(logging.WARNING):
         _take_extra(pool)
         assert "Unknown Immersion value" not in caplog.text
+        assert "Bad tile" in caplog.text  # errors are kept
         BioFile(pool.biofile.filename).open()
         assert "Unknown Immersion value" in caplog.text
 
@@ -345,6 +347,21 @@ def test_reads_do_not_wait_for_readers_to_open(
     read_done.set()
     _wait_for_readers(pool)
     assert pool._n_open > 1  # for the next read
+
+
+def test_helpers_start_only_on_idle_threads(
+    fake_file: Callable, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = fake_file("sizeZ=8")
+    arr, expected = ParallelArray(_pool(path, 4), 0), np.asarray(_serial(path))
+    idle = threading.Semaphore(0)  # every thread is helping other reads
+    monkeypatch.setattr(_parallel, "_IDLE_THREADS", idle)
+    with monkeypatch.context() as m:
+        m.setattr(_parallel, "_EXECUTOR", None)  # nothing may wait in its queue
+        np.testing.assert_array_equal(np.asarray(arr), expected)
+    idle.release()
+    np.testing.assert_array_equal(np.asarray(arr), expected)
+    assert idle.acquire(timeout=5)  # the helper's thread is idle again
 
 
 def test_copies_open_readers_of_their_own(fake_file: Callable) -> None:

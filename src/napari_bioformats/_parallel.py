@@ -10,6 +10,7 @@ read into jobs (planes, or tiles of a plane) that run on a `ReaderPool`'s
 from __future__ import annotations
 
 import logging
+import math
 import operator
 import os
 import queue
@@ -26,6 +27,9 @@ from jpype import JClass
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
 
+    # (index in the output, (t, c, z)), rows (start, stop), columns (start, stop)
+    _Job = tuple[tuple[int, tuple[int, int, int]], tuple[int, int], tuple[int, int]]
+
 T = TypeVar("T")
 
 log = logging.getLogger(__name__)
@@ -33,16 +37,39 @@ log = logging.getLogger(__name__)
 # One set of threads for the whole process: JPype attaches every thread that
 # calls Java to the JVM and never detaches it, so threads that come and go
 # (e.g. an executor per file) would leak JVM threads.
-_EXECUTOR = ThreadPoolExecutor(thread_name_prefix="napari-bioformats-read")
+_N_THREADS = min(32, (os.cpu_count() or 1) + 4)  # ThreadPoolExecutor's default
+_EXECUTOR = ThreadPoolExecutor(_N_THREADS, thread_name_prefix="napari-bioformats-read")
+_IDLE_THREADS = threading.Semaphore(_N_THREADS)
 
 # Bio-Formats logs to bffile's logger, on the thread that called it
 _quiet = threading.local()
-logging.getLogger("bffile").addFilter(lambda _: not getattr(_quiet, "active", False))
+logging.getLogger("bffile").addFilter(
+    lambda r: r.levelno >= logging.ERROR or not getattr(_quiet, "active", False)
+)
+
+
+def _start_if_idle(fn: Callable[[], None]) -> bool:
+    """Run `fn` on an idle pool thread, if there is one.
+
+    Never queues `fn`: one waiting behind other reads would keep its read's
+    output array alive, and start too late to help.
+    """
+    if not _IDLE_THREADS.acquire(blocking=False):
+        return False
+
+    def run() -> None:
+        try:
+            fn()
+        finally:
+            _IDLE_THREADS.release()
+
+    _EXECUTOR.submit(run)
+    return True
 
 
 @contextmanager
 def _without_java_log() -> Iterator[None]:
-    """Drop the log events of Bio-Formats calls on this thread."""
+    """Drop Bio-Formats' log events below ERROR on this thread."""
     _quiet.active = True
     try:
         yield
@@ -97,7 +124,7 @@ class ReaderPool:
     def run(self, fn: Callable[[BioFile, T], None], jobs: Sequence[T], n: int) -> None:
         """Call `fn(bf, job)` for every job, on up to `n` `BioFile`s at once.
 
-        The calling thread works through the jobs, and up to `n - 1` pool
+        The calling thread works through the jobs, and up to `n - 1` idle pool
         threads help, each with a `BioFile` of its own. A helper that finds none
         idle opens one, or, if it can't, leaves its share to the others. Returns
         once every job is done, without waiting for a helper that is still
@@ -138,7 +165,8 @@ class ReaderPool:
 
         with self.reader() as bf:
             for _ in range(min(n, len(jobs)) - 1):
-                _EXECUTOR.submit(helper)
+                if not _start_if_idle(helper):
+                    break  # every thread is helping other reads
             drain(bf)
         todo.join()  # the helpers' jobs, not a helper still opening a `BioFile`
         if errors:
@@ -204,7 +232,7 @@ class ParallelArray:
         # the indices this view reads per dimension (T, C, Z, Y, X and, for RGB,
         # S): a range, or an int for a dimension dropped by integer indexing
         self._region: tuple[range | int, ...] = tuple(
-            range(n) for n in meta.shape[: 6 if meta.shape.rgb > 1 else 5]
+            range(n) for n in meta.shape.as_array_shape
         )
         # the reader's series and resolution must not change during a read
         with pool.reader() as bf:
@@ -225,7 +253,7 @@ class ParallelArray:
 
     @property
     def size(self) -> int:
-        return int(np.prod(self.shape))
+        return math.prod(self.shape)
 
     @property
     def nbytes(self) -> int:
@@ -283,7 +311,7 @@ class ParallelArray:
             ys = _spans(y.start, y.stop, self._tile_size[0])
             xs = _spans(x.start, x.stop, self._tile_size[1])
 
-        def read(bf: BioFile, job: tuple) -> None:
+        def read(bf: BioFile, job: _Job) -> None:
             (i, (t, c, z)), (ya, yb), (xa, xb) = job
             plane = bf.read_plane(
                 t,
