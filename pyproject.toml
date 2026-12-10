@@ -29,9 +29,9 @@ classifiers = [
 dependencies = [
     "napari>=0.5.0",
     "bffile>=0.1.0",
-    # bffile's transitive dependency (via scyjava). 1.8.1 throttles the Java GC ->
-    # Python gc.collect() bridge (jpype#1506), which otherwise stalls every
-    # reader thread at each forced collection. 1.8.0 is yanked.
+    # 1.8.1 throttles the Java GC -> Python gc.collect() bridge (jpype#1506),
+    # which otherwise stalls every reader thread at each forced collection.
+    # 1.8.0 is yanked.
     "jpype1>=1.8.1",
 ]
 

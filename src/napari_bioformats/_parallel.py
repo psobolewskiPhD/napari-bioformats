@@ -49,7 +49,7 @@ logging.getLogger("bffile").addFilter(
 
 
 def _start_if_idle(fn: Callable[[], None]) -> bool:
-    """Run `fn` on an idle pool thread, if there is one.
+    """Run `fn` on an idle `_EXECUTOR` thread, if there is one.
 
     Never queues `fn`: one waiting behind other reads would keep its read's
     output array alive, and start too late to help.
@@ -92,8 +92,8 @@ class ReaderPool:
 
     Each read borrows a `BioFile` that no other thread is using, so once the
     pool has `biofile`, read it only through the pool. The extra `BioFile`s are
-    opened when first needed, with only the metadata that reads need, and
-    closed by their finalizers once the pool is freed.
+    opened when first needed, and closed by their finalizers once the pool is
+    freed.
     """
 
     def __init__(self, biofile: BioFile, size: int) -> None:
@@ -124,12 +124,11 @@ class ReaderPool:
     def run(self, fn: Callable[[BioFile, T], None], jobs: Sequence[T], n: int) -> None:
         """Call `fn(bf, job)` for every job, on up to `n` `BioFile`s at once.
 
-        The calling thread works through the jobs, and up to `n - 1` idle pool
-        threads help, each with a `BioFile` of its own. A helper that finds none
-        idle opens one, or, if it can't, leaves its share to the others. Returns
-        once every job is done, without waiting for a helper that is still
-        opening its `BioFile`. After an error, the others stop after their
-        current job, and the first error is raised.
+        The calling thread works through the jobs, helped by up to `n - 1` idle
+        `_EXECUTOR` threads, each with a `BioFile` of its own. Returns once every
+        job is done, without waiting for a helper still opening its `BioFile`.
+        After an error, the others stop after their current job, and the first
+        error is raised.
         """
         todo: queue.Queue[T] = queue.Queue()
         for job in jobs:
@@ -168,7 +167,7 @@ class ReaderPool:
                 if not _start_if_idle(helper):
                     break  # every thread is helping other reads
             drain(bf)
-        todo.join()  # the helpers' jobs, not a helper still opening a `BioFile`
+        todo.join()  # waits for jobs, not for helpers
         if errors:
             raise errors[0]
 
@@ -186,11 +185,10 @@ class ReaderPool:
                 return self._idle.pop()
             self._n_open += 1
         try:
-            # Only the metadata that reads need: Bio-Formats skips the file's
-            # original metadata, which bffile converts to Python on every open
-            # (thousands of entries in some LIFs: slow, and slower still when
-            # several readers open at once). Not for `self.biofile`: some
-            # readers (e.g. SVS) then also leave out OME metadata (pixel size).
+            # Skip the file's original metadata, which bffile converts to Python
+            # on every open: slow for LIFs with thousands of entries, more so
+            # when several open at once. Not for `self.biofile`: some readers
+            # (e.g. SVS) then also leave out OME metadata such as pixel size.
             with _without_java_log():  # it would repeat what `self.biofile` logged
                 return BioFile(
                     self.biofile.filename,
@@ -326,7 +324,7 @@ class ParallelArray:
                 plane = plane[..., s.start : s.stop]
             out[i, ya - y.start : yb - y.start, xa - x.start : xb - x.start] = plane
 
-        # like a serial read, which needs its largest job's bytes on the Java heap
+        # as many jobs at once as the Java heap holds, and at least one
         job_bytes = (
             max(b - a for a, b in ys)
             * max(b - a for a, b in xs)

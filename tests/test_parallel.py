@@ -1,5 +1,5 @@
-"""ParallelArray must read what bffile's LazyBioArray reads, and use each BioFile
-on one thread at a time."""
+"""ParallelArray must read what bffile's LazyBioArray reads; ReaderPool must lend
+each BioFile to one thread at a time."""
 
 from __future__ import annotations
 
@@ -64,7 +64,8 @@ def _serial(path: str) -> Any:
 
 
 def _wait_for_readers(pool: ReaderPool) -> None:
-    """Wait until every open reader is back in the pool."""
+    """Wait until every open reader is back: helpers may still be giving theirs
+    back, or opening one, after a read returns."""
     with pool._cond:
         assert pool._cond.wait_for(lambda: len(pool._idle) == pool._n_open, 5)
 
@@ -188,7 +189,7 @@ def test_extra_readers_open_without_java_log(
         _take_extra(pool)
         assert "Unknown Immersion value" not in caplog.text
         assert "Bad tile" in caplog.text  # errors are kept
-        BioFile(pool.biofile.filename).open()
+        BioFile(pool.biofile.filename).open()  # other opens still log
         assert "Unknown Immersion value" in caplog.text
 
 
@@ -346,7 +347,7 @@ def test_reads_do_not_wait_for_readers_to_open(
     assert opening  # the read is done while a helper is still opening a reader
     read_done.set()
     _wait_for_readers(pool)
-    assert pool._n_open > 1  # for the next read
+    assert pool._n_open > 1  # kept for the next read
 
 
 def test_helpers_start_only_on_idle_threads(
